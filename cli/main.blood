@@ -1,0 +1,180 @@
+/// `printer info`, `print`, `status` and `cancel`.
+namespace print_cli
+
+/// Print on network printers, without a driver.
+@derive(cli.Command)
+@cli.Command(name: "printer", version: "0.1.0", after_help: "PRINTER is an address such as 192.168.1.20 or ipp://printer.local/ipp/print.\nExit codes: 0 done, 2 failed.")
+pub enum Args {
+    @cli.Command(help: "Show what a printer can do and how it is")
+    Info {
+        @cli.Command(positional: true, help: "Address of the printer")
+        printer: str,
+        @cli.Command(help: "Give up after this many seconds without an answer")
+        patience: u32 = 60,
+    },
+    @cli.Command(help: "Print a file")
+    Print {
+        @cli.Command(positional: true, help: "Address of the printer")
+        printer: str,
+        @cli.Command(positional: true, help: "The file, most printers understand PDF or JPEG")
+        file: str,
+        @cli.Command(help: "How many copies")
+        copies: u32 = 1,
+        @cli.Command(help: "Sides: one, long (turned like a book) or short (turned like a wall calendar)")
+        sides: str = "",
+        @cli.Command(help: "Without color")
+        gray: bool,
+        @cli.Command(help: "Paper: a4, a5, a3, a6, letter, legal, or a name from info")
+        paper: str = "",
+        @cli.Command(help: "Pages, for example 2 or 1-3")
+        pages: str = "",
+        @cli.Command(help: "Give up after this many seconds without an answer")
+        patience: u32 = 60,
+        @cli.Command(help: "Only ask whether the printer would accept it")
+        check: bool,
+        @cli.Command(help: "Wait until it is printed")
+        wait: bool,
+    },
+    @cli.Command(help: "Show how a job is going")
+    Status {
+        @cli.Command(positional: true, help: "Address of the printer")
+        printer: str,
+        @cli.Command(positional: true, help: "Number of the job")
+        job: u32,
+    },
+    @cli.Command(help: "Stop a job")
+    Cancel {
+        @cli.Command(positional: true, help: "Address of the printer")
+        printer: str,
+        @cli.Command(positional: true, help: "Number of the job")
+        job: u32,
+    },
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Stdio } {
+    match try cli.parse<Args>(std.os.args()) {
+        .Ok(args) => run(args) catch {
+            print.Error { message, .. } => failed(message),
+            Problem { message } => failed(message),
+            std.sys.IoError { path, kind } => failed("$path: ${std.sys.IoKind.message(kind)}"),
+        },
+        .Err(u) => cli.report(u),
+    }
+}
+
+struct Problem { message: str }
+
+priv fn run(args: Args) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Stdio } fails { Problem, print.Error, std.sys.IoError } {
+    match args {
+        .Info { printer, patience } => {
+            let p = print.Printer { patience, ..print.Printer.at(printer)? }
+            std.sys.Stdio.write_out(describe(p.info()?))?
+        },
+        .Print { printer, file, copies, sides, gray, paper, pages, patience, check, wait } => {
+            let p = print.Printer { patience, ..print.Printer.at(printer)? }
+            let document = std.sys.Fs.read(file)?
+            let options = print.Options {
+                name: file_name(file)
+                copies
+                sides: parse_sides(sides)?
+                color: if gray { .Some(false) } else { .None }
+                paper: paper.clone()
+                pages: parse_pages(pages)?
+            }
+            if check {
+                p.check(document, options)?
+                std.sys.Stdio.write_out("the printer would accept this\n")?
+                return 0
+            }
+            let job = p.print(document, options)?
+            std.sys.Stdio.write_out("job ${job.id}: ${state_text(job)}\n")?
+            if wait { return follow(p, job)? }
+        },
+        .Status { printer, job } => {
+            let j = print.Printer.at(printer)?.job(job)?
+            std.sys.Stdio.write_out("job $job: ${state_text(j)}\n")?
+        },
+        .Cancel { printer, job } => {
+            print.Printer.at(printer)?.cancel(job)?
+            std.sys.Stdio.write_out("job $job: canceled\n")?
+        },
+    }
+    0
+}
+
+/// Shows every change until the job is over.
+priv fn follow(p: print.Printer, first: print.Job) -> u8 needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Stdio } fails { print.Error, std.sys.IoError } {
+    let shown = state_text(first)
+    let job = first.clone()
+    while !job.is_over() {
+        std.sys.Clock.sleep(std.time.millis(1000))
+        job = p.job(first.id)?
+        let now = state_text(job)
+        if now != shown { std.sys.Stdio.write_out("job ${first.id}: $now\n")? }
+        shown = now
+    }
+    if job.state is .Done { 0 } else { 2 }
+}
+
+priv fn state_text(j: print.Job) -> str {
+    let state = match j.state {
+        .Waiting => "waiting",
+        .Held => "held back",
+        .Printing => "printing",
+        .Stopped => "stopped, look at the printer",
+        .Canceled => "canceled",
+        .Failed => "failed",
+        .Done => "done",
+        .Unknown => "in an unknown state",
+    }
+    if j.reasons.is_empty() { state.clone() } else { printable("$state (${std.text.join(j.reasons, ", ")})") }
+}
+
+priv fn describe(i: print.Info) -> str {
+    let state = match i.state { .Idle => "ready", .Printing => "printing", .Stopped => "stopped", .Unknown => "unknown" }
+    let lines: Vec<str> = []
+    for (what, value) in [
+        ("Name", i.name.clone()), ("Model", i.model.clone()), ("Location", i.location.clone()),
+        ("State", if i.accepts_jobs { state.clone() } else { "$state, does not accept jobs" }), ("Reasons", std.text.join(i.reasons, ", ")),
+        ("Color", if i.color { "yes" } else { "no" }), ("Two-sided", if i.two_sided { "yes" } else { "no" }), ("Formats", std.text.join(i.formats, ", ")),
+        ("Default paper", i.default_paper.clone()), ("Loaded paper", std.text.join(i.loaded, ", ")), ("All papers", std.text.join(i.papers, ", ")),
+    ] { if !value.is_empty() { lines.push("$what: $value\n") } }
+    for s in i.supplies { lines.push("${s.name}: ${if s.percent is .Some(p) { "$p %" } else { "unknown" }}\n") }
+    // A printer could send control characters that change the terminal.
+    printable(std.text.join(lines, ""))
+}
+
+priv fn file_name(path: str) -> str {
+    let parts = std.text.split(path, "/")
+    parts[parts.len() - 1].clone()
+}
+
+priv fn printable(text: str) -> str {
+    let out = ""
+    for c in text.chars() { if c >= 0x20 && c != 0x7F && !(c >= 0x80 && c < 0xA0) || c == '\n' { out.push_char(c) } }
+    out
+}
+
+priv fn parse_sides(text: str) -> Option<print.Sides> fails { Problem } {
+    match text {
+        "" => .None,
+        "one" => .Some(.One),
+        "long" => .Some(.LongEdge),
+        "short" => .Some(.ShortEdge),
+        _ => fail Problem { message: "--sides is one, long or short" },
+    }
+}
+
+priv fn parse_pages(text: str) -> Option<(u32, u32)> fails { Problem } {
+    if text.is_empty() { return .None }
+    let ends = std.text.split(text, "-")
+    let first: Option<u32> = try std.num.parse_u32(ends[0])
+    let last: Option<u32> = try std.num.parse_u32(ends[ends.len() - 1])
+    if ends.len() <= 2 { if first is .Some(a) { if last is .Some(b) { return .Some((a, b)) } } }
+    fail Problem { message: "--pages is for example 2 or 1-3" }
+}
+
+priv fn failed(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("printer: ${printable(message)}")
+    2
+}

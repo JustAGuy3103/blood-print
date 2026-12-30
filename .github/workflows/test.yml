@@ -1,0 +1,43 @@
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The Blood version comes from `toolchain` in workspace.blood, so it is set in one place.
+      - name: Install Blood
+        run: |
+          version=$(sed -n 's/.*toolchain: "\([0-9.]*\)".*/\1/p' workspace.blood)
+          test -n "$version"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/install.sh" \
+            "https://raw.githubusercontent.com/anomalyco/blood/v$version/tools/install/install.sh"
+          sh "$RUNNER_TEMP/install.sh" --version "$version"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Check
+        run: blood check
+
+      - name: Lint
+        run: blood lint
+
+      - name: Test
+        run: blood test
+
+      - name: Build
+        run: mkdir -p build && blood build print_cli.main -o build/printer
+
+      - name: Print on simulated printers
+        run: python3 scripts/test-cli.py build/printer

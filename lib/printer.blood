@@ -1,0 +1,262 @@
+/// Printers and what can be done with them.
+namespace print
+
+/// Where a printer is. Nothing is sent until one of its functions is used.
+@derive(Eq, Show)
+pub struct Printer {
+    pub host: str
+    pub port: u16 = 631
+    pub path: str = "/ipp/print"
+    /// Shown by the printer as the owner of jobs.
+    pub user: str = "blood"
+    /// After how many seconds without any sign of life to give up.
+    pub patience: u32 = 60
+}
+
+/// Reads an address such as `192.168.1.20`, `printer.local:631` or `ipp://printer.local/ipp/print`.
+pub fn Printer.at(address: str) -> Printer fails { Error } {
+    let bad = Error { kind: .BadAddress, message: "$address is no address of a printer" }
+    for b in std.bytes.of_str(address) { if b <= ' ' || b >= 0x7F { fail bad.clone() } }
+    let rest = address.clone()
+    let port: u16 = 631
+    if std.text.contains(address, "://") {
+        let scheme = std.text.ascii_lower_str(address[0..std.text.find(address, "://") ?? 0].clone())
+        rest = address[scheme.len() + 3..].clone()
+        match scheme {
+            "ipp" => {},
+            "http" => { port = 80 },
+            "ipps" | "https" => fail Error { kind: .Protected, message: "encrypted connections are not supported, try ipp://$rest" },
+            _ => fail bad.clone(),
+        }
+    }
+    let slash = std.text.find(rest, "/") ?? rest.len()
+    let path = if slash < rest.len() { rest[slash..].clone() } else { "/ipp/print" }
+    let host = rest[0..slash].clone()
+    // IPv6 addresses stand in brackets, because they contain colons themselves.
+    let after = if std.text.starts_with(host, "[") { std.text.find(host, "]") ?? fail bad.clone() } else { 0 }
+    let colon = after
+    while colon < host.len() && host.byte(colon) != ':' { colon += 1 }
+    if colon < host.len() {
+        let given: Option<u16> = try std.num.parse_u16(host[colon + 1..])
+        port = given ?? fail bad.clone()
+        host = host[0..colon].clone()
+    }
+    host = std.text.replace(std.text.replace(host, "[", ""), "]", "")
+    if host.is_empty() || port == 0 || std.text.contains(host, "@") { fail bad.clone() }
+    Printer { host, port, path }
+}
+
+fn Printer.authority(p: Printer) -> str { "${if std.text.contains(p.host, ":") { "[${p.host}]" } else { p.host.clone() }}:${p.port}" }
+
+fn Printer.uri(p: Printer) -> str { "ipp://${p.authority()}${p.path}" }
+
+@derive(Copy, Eq, Show)
+pub enum PrinterState { Idle, Printing, Stopped, Unknown }
+
+@derive(Eq, Show)
+pub struct Supply {
+    /// For example `Black Cartridge`.
+    pub name: str
+    /// `None` if the printer does not know.
+    pub percent: Option<u32>
+}
+
+pub struct Info {
+    pub name: str
+    pub model: str
+    pub location: str
+    pub state: PrinterState
+    /// What is wrong or worth knowing, for example `media-empty-error` or `toner-low-warning`.
+    pub reasons: Vec<str>
+    pub accepts_jobs: bool
+    /// What the printer understands, for example `application/pdf`.
+    pub formats: Vec<str>
+    pub color: bool
+    pub two_sided: bool
+    /// Paper sizes that can be chosen, for example `iso_a4_210x297mm`.
+    pub papers: Vec<str>
+    /// Paper that is in the printer now. Empty if the printer does not say.
+    pub loaded: Vec<str>
+    pub default_paper: str
+    pub supplies: Vec<Supply>
+}
+
+/// Asks the printer about itself.
+pub fn Printer.info(p: Printer) -> Info needs { std.sys.Net, std.sys.Dns, std.sys.Clock } fails { Error } { read_info(p.ask(Request.start(GET_PRINTER, p.uri(), p.user), [])?) }
+
+priv fn read_info(a: Answer) -> Info {
+    let levels = a.values("marker-levels")
+    let names = a.texts("marker-names")
+    let color = a.flag("color-supported") ?? a.texts("print-color-mode-supported").contains("color")
+    Info {
+        name: a.text("printer-name")
+        model: a.text("printer-make-and-model")
+        location: a.text("printer-location")
+        state: match a.number("printer-state") { .Some(3) => PrinterState.Idle, .Some(4) => PrinterState.Printing, .Some(5) => PrinterState.Stopped, _ => PrinterState.Unknown }
+        reasons: [r.clone() for r in a.texts("printer-state-reasons") if r != "none"]
+        accepts_jobs: a.flag("printer-is-accepting-jobs") ?? true
+        formats: a.texts("document-format-supported")
+        color
+        two_sided: a.texts("sides-supported").contains("two-sided-long-edge")
+        papers: a.texts("media-supported")
+        loaded: a.texts("media-ready")
+        default_paper: a.text("media-default")
+        supplies: [Supply { name: names[i].clone(), percent: if i < levels.len() { level(levels[i]) } else { .None } } for i in 0..names.len()]
+    }
+}
+
+/// Below zero means that the printer cannot tell.
+priv fn level(v: Value) -> Option<u32> { if v is .Number(n) { if n >= 0 && n <= 100 { .Some(n.to_u32()) } else { .None } } else { .None } }
+
+@derive(Copy, Eq, Show)
+pub enum Sides {
+    One,
+    /// Turned like a book.
+    LongEdge,
+    /// Turned like a calendar on the wall.
+    ShortEdge,
+}
+
+/// What is left out stays as it is set in the printer.
+@derive(Eq, Show)
+pub struct Options {
+    /// Shown on the printer.
+    pub name: str = "Document"
+    pub copies: u32 = 1
+    pub sides: Option<Sides> = .None
+    pub color: Option<bool> = .None
+    /// `a4`, `a5`, `a3`, `letter`, `legal`, or a name from `Info.papers`.
+    pub paper: str = ""
+    /// First and last page.
+    pub pages: Option<(u32, u32)> = .None
+    /// The kind of the file, for example `application/pdf`. Found out from the file if empty.
+    pub format: str = ""
+}
+
+@derive(Copy, Eq, Show)
+pub enum JobState { Waiting, Held, Printing, Stopped, Canceled, Failed, Done, Unknown }
+
+@derive(Eq, Show)
+pub struct Job {
+    pub id: u32
+    pub state: JobState
+    pub reasons: Vec<str>
+}
+
+/// Whether nothing more will happen.
+pub fn Job.is_over(j: Job) -> bool { j.state is .Canceled | .Failed | .Done }
+
+/// Prints a document. The printer must understand its format itself, this is checked before.
+pub fn Printer.print(p: Printer, document: [u8], o: Options) -> Job needs { std.sys.Net, std.sys.Dns, std.sys.Clock } fails { Error } {
+    let format = p.usable_format(document, o)?
+    read_job(p.ask(job_request(PRINT_JOB, p, o, format)?, document)?)
+}
+
+/// Asks whether the printer would accept this, without printing.
+pub fn Printer.check(p: Printer, document: [u8], o: Options) needs { std.sys.Net, std.sys.Dns, std.sys.Clock } fails { Error } {
+    let format = p.usable_format(document, o)?
+    let _ = p.ask(job_request(VALIDATE_JOB, p, o, format)?, [])?
+}
+
+fn Printer.usable_format(p: Printer, document: [u8], o: Options) -> str needs { std.sys.Net, std.sys.Dns, std.sys.Clock } fails { Error } {
+    if document.is_empty() { fail Error { kind: .Unsupported, message: "the document is empty" } }
+    let format = if o.format.is_empty() { format_of(document) } else { o.format.clone() }
+    let info = p.info()?
+    if !info.formats.is_empty() && !info.formats.contains(format) {
+        fail Error { kind: .Unsupported, message: "this printer cannot print $format itself, only ${std.text.join([f.clone() for f in info.formats if f != "application/octet-stream"], ", ")}" }
+    }
+    format
+}
+
+/// What a file is, from its first bytes. `application/octet-stream` leaves it to the printer.
+pub fn format_of(document: [u8]) -> str {
+    let start = std.text.from_utf8_lossy(document[0..std.num.min(document.len(), 8)])
+    if std.text.starts_with(start, "%PDF") { return "application/pdf" }
+    if std.text.starts_with(start, "%!") { return "application/postscript" }
+    if std.text.starts_with(start, "RaS2") { return "image/pwg-raster" }
+    if std.text.starts_with(start, "UNIRAST") { return "image/urf" }
+    if document.len() >= 3 && document[0] == 0xFF && document[1] == 0xD8 && document[2] == 0xFF { return "image/jpeg" }
+    if document.len() >= 4 && document[0] == 0x89 && document[1] == 'P' && document[2] == 'N' && document[3] == 'G' { return "image/png" }
+    for b in document { if b < ' ' && b != '\n' && b != '\r' && b != '\t' && b != 0x0C { return "application/octet-stream" } }
+    if (try std.text.from_utf8_slice(document)) is .Ok(_) { "text/plain" } else { "application/octet-stream" }
+}
+
+priv const PAPERS: [(str, str); 6] = [
+    ("a3", "iso_a3_297x420mm"), ("a4", "iso_a4_210x297mm"), ("a5", "iso_a5_148x210mm"), ("a6", "iso_a6_105x148mm"), ("letter", "na_letter_8.5x11in"), ("legal", "na_legal_8.5x14in"),
+]
+
+priv fn paper_name(paper: str) -> str {
+    for p in PAPERS { if p.0 == std.text.ascii_lower_str(paper) { return p.1.clone() } }
+    paper.clone()
+}
+
+priv fn job_request(operation: u16, p: Printer, o: Options, format: str) -> Request fails { Error } {
+    if o.copies == 0 || o.copies > 9999 { fail Error { kind: .Unsupported, message: "the number of copies goes from 1 to 9999" } }
+    let r = Request.start(operation, p.uri(), p.user)
+    r.text(NAME, "job-name", o.name)
+    // Refuse options that the printer does not have, instead of printing in another way.
+    r.flag("ipp-attribute-fidelity", true)
+    r.text(FORMAT, "document-format", format)
+    r.group(JOB)
+    if o.copies > 1 { r.number(INTEGER, "copies", o.copies) }
+    if o.sides is .Some(s) { r.text(KEYWORD, "sides", match s { .One => "one-sided", .LongEdge => "two-sided-long-edge", .ShortEdge => "two-sided-short-edge" }) }
+    if o.color is .Some(c) { r.text(KEYWORD, "print-color-mode", if c { "color" } else { "monochrome" }) }
+    if !o.paper.is_empty() { r.text(KEYWORD, "media", paper_name(o.paper)) }
+    if o.pages is .Some(range) {
+        if range.0 == 0 || range.0 > range.1 || range.1 > 0x7FFFFFFF { fail Error { kind: .Unsupported, message: "there are no pages ${range.0} to ${range.1}" } }
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_u32_be(range.0)
+        bytes.push_u32_be(range.1)
+        r.value(RANGE, "page-ranges", bytes.view_of())
+    }
+    r
+}
+
+/// How a job is going.
+pub fn Printer.job(p: Printer, id: u32) -> Job needs { std.sys.Net, std.sys.Dns, std.sys.Clock } fails { Error } {
+    let r = Request.start(GET_JOB, p.uri(), "")
+    r.number(INTEGER, "job-id", id)
+    if !p.user.is_empty() { r.text(NAME, "requesting-user-name", p.user) }
+    read_job(p.ask(r, [])?)
+}
+
+/// Stops a job that is not finished.
+pub fn Printer.cancel(p: Printer, id: u32) needs { std.sys.Net, std.sys.Dns, std.sys.Clock } fails { Error } {
+    let r = Request.start(CANCEL_JOB, p.uri(), "")
+    r.number(INTEGER, "job-id", id)
+    if !p.user.is_empty() { r.text(NAME, "requesting-user-name", p.user) }
+    let _ = p.ask(r, [])?
+}
+
+priv fn read_job(a: Answer) -> Job {
+    Job {
+        id: if a.number("job-id") is .Some(n) { std.num.max(n, 0).to_u32() } else { 0 }
+        state: match a.number("job-state") {
+            .Some(3) => JobState.Waiting,
+            .Some(4) => JobState.Held,
+            .Some(5) => JobState.Printing,
+            .Some(6) => JobState.Stopped,
+            .Some(7) => JobState.Canceled,
+            .Some(8) => JobState.Failed,
+            .Some(9) => JobState.Done,
+            _ => JobState.Unknown,
+        }
+        reasons: [r.clone() for r in a.texts("job-state-reasons") if r != "none"]
+    }
+}
+
+/// Sends a question. Printers that only know the older version of the protocol are asked again in it.
+fn Printer.ask(p: Printer, move r: Request, document: [u8]) -> Answer needs { std.sys.Net, std.sys.Dns, std.sys.Clock } fails { Error } {
+    let bytes = (move r).finish(document)
+    for version in [2u8, 1] {
+        bytes[0] = version
+        bytes[1] = if version == 1 { 1 } else { 0 }
+        let .Some(a) = parse_answer(exchange(p, bytes)?) else { fail Error { kind: .NoPrinter, message: "${p.authority()}: the answer is damaged or does not come from a printer" } }
+        if a.status == VERSION_NOT_SUPPORTED && version == 2 { continue }
+        if a.status >= 0x0100 { fail status_error(a.status, std.text.join([x.name.clone() for x in a.attributes if x.group == UNSUPPORTED], ", ")) }
+        return a
+    }
+    fail status_error(VERSION_NOT_SUPPORTED, "")
+}
+
+priv const VERSION_NOT_SUPPORTED: u16 = 0x0503

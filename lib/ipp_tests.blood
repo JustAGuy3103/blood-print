@@ -1,0 +1,93 @@
+namespace print
+
+/// The first example of RFC 8010, appendix A.1, without the document. Text in quotes is as it is,
+/// numbers are bytes.
+priv fn rfc_example() -> Vec<u8> {
+    let out: Vec<u8> = []
+    let add = std.bytes.Bytes.new()
+    add.push_bytes([1, 1, 0, 2, 0, 0, 0, 1, 1])
+    for part in [(0x47u8, "attributes-charset", "utf-8"), (0x48, "attributes-natural-language", "en-us"), (0x45, "printer-uri", "ipp://printer.example.com/ipp/print/pinetree"), (0x42, "job-name", "foobar")] {
+        add.push_byte(part.0)
+        add.push_u16_be(part.1.len().to_u16())
+        add.push_str(part.1)
+        add.push_u16_be(part.2.len().to_u16())
+        add.push_str(part.2)
+    }
+    add.push_bytes([0x22, 0, 0x16])
+    add.push_str("ipp-attribute-fidelity")
+    add.push_bytes([0, 1, 1, 2, 0x21, 0, 6])
+    add.push_str("copies")
+    add.push_bytes([0, 4, 0, 0, 0, 0x14, 0x44, 0, 5])
+    add.push_str("sides")
+    add.push_bytes([0, 0x13])
+    add.push_str("two-sided-long-edge")
+    add.push_byte(3)
+    for b in add.view_of() { out.push(b) }
+    out
+}
+
+test "the example of the standard is written byte by byte" {
+    let r = Request { out: std.bytes.Bytes.new() }
+    r.out.push_bytes([1, 1, 0, 2, 0, 0, 0, 1])
+    r.group(OPERATION)
+    r.text(CHARSET, "attributes-charset", "utf-8")
+    r.text(LANGUAGE, "attributes-natural-language", "en-us")
+    r.text(URI, "printer-uri", "ipp://printer.example.com/ipp/print/pinetree")
+    r.text(NAME, "job-name", "foobar")
+    r.flag("ipp-attribute-fidelity", true)
+    r.group(JOB)
+    r.number(INTEGER, "copies", 20)
+    r.text(KEYWORD, "sides", "two-sided-long-edge")
+    assert (move r).finish([]) == rfc_example()
+}
+
+test "and it is read" {
+    let a = parse_answer(rfc_example()).get()?
+    assert a.status == 2 && a.attributes.len() == 7
+    assert a.text("job-name") == "foobar" && a.number("copies") == .Some(20) && a.flag("ipp-attribute-fidelity") == .Some(true)
+    assert a.attributes[6].group == JOB && a.attributes[0].group == OPERATION && a.number("missing") is .None && a.text("copies").is_empty()
+}
+
+test "several values, collections and languages" {
+    let r = Request { out: std.bytes.Bytes.new() }
+    r.out.push_bytes([2, 0, 0, 0, 0, 0, 0, 1, 4])
+    r.text(KEYWORD, "media", "a")
+    r.text(KEYWORD, "", "b")
+    r.value(COLLECTION, "media-col", [])
+    r.value(0x4A, "", [0x78])
+    r.value(COLLECTION, "", [])
+    r.value(0x4A, "", [0x79])
+    r.number(INTEGER, "", 5)
+    r.value(COLLECTION_END, "", [])
+    r.value(COLLECTION_END, "", [])
+    r.value(NAME_WITH_LANGUAGE, "printer-name", [0, 2, 0x64, 0x65, 0, 3, 0x41, 0x62, 0x63])
+    r.value(RANGE, "copies-supported", [0, 0, 0, 1, 0, 0, 0, 99])
+    r.number(INTEGER, "level", 0xFFFFFFFF)
+    let a = parse_answer((move r).finish([9, 9])).get()?
+    assert a.texts("media") == ["a", "b"] && a.values("media-col") == [Value.Other] && a.text("printer-name") == "Abc"
+    assert a.values("copies-supported") == [Value.Range { from: 1, to: 99 }] && a.number("level") == .Some(-1) && a.attributes.len() == 5
+}
+
+test "damaged answers do not stop the program" {
+    let good = rfc_example()
+    for i in 0..good.len() {
+        assert parse_answer(good[0..i]) is .None
+        for other in [0u8, 1, 3, 0x34, 0x35, 0x37, 0xFF] {
+            let bad = good.clone()
+            bad[i] = other
+            let _ = parse_answer(bad)
+        }
+    }
+}
+
+test "long names are cut between characters" {
+    let r = Request { out: std.bytes.Bytes.new() }
+    let long = "a"
+    for _ in 0..200 { long.push("ö") }
+    r.text(NAME, "", long)
+    assert r.out.len() == 5 + 255
+    let short = Request { out: std.bytes.Bytes.new() }
+    long = long[1..].clone()
+    short.text(NAME, "", long)
+    assert short.out.len() == 5 + 254
+}

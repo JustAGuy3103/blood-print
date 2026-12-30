@@ -1,0 +1,38 @@
+namespace print
+
+test "addresses" {
+    for good in [
+        ("192.168.1.20", "192.168.1.20", 631u16, "/ipp/print"), ("printer.local:8631", "printer.local", 8631, "/ipp/print"),
+        ("ipp://printer.local/ipp/lp", "printer.local", 631, "/ipp/lp"), ("IPP://p:1/", "p", 1, "/"), ("http://p/ipp", "p", 80, "/ipp"),
+        ("[fe80::1]", "fe80::1", 631, "/ipp/print"), ("ipp://[::1]:9/x", "::1", 9, "/x"),
+    ] {
+        let p = Printer.at(good.0)?
+        assert p.host == good.1 && p.port == good.2 && p.path == good.3
+    }
+    assert Printer.at("[::1]:9")?.uri() == "ipp://[::1]:9/ipp/print"
+    for bad in ["", "p:", "p:0", "p:70000", "p:x", "ftp://p", "a b", "p/\r\nX: y", "user@p", "ipp://", "[::1", "drucker-ä"] { assert (try Printer.at(bad)) is .Err(_) }
+    for secure in ["ipps://p", "https://p"] { match try Printer.at(secure) { .Ok(_) => assert false, .Err(e) => assert e.kind == .Protected } }
+}
+
+test "kinds of files" {
+    for f in [("%PDF-1.7", "application/pdf"), ("%!PS", "application/postscript"), ("RaS2x", "image/pwg-raster"), ("UNIRAST\0", "image/urf"), ("Hello Ä\n", "text/plain"), ("a\0b", "application/octet-stream")] {
+        assert format_of(std.bytes.of_str(f.0)) == f.1
+    }
+    assert format_of([0xFF, 0xD8, 0xFF, 0xE0]) == "image/jpeg" && format_of([0x89, 0x50, 0x4E, 0x47, 0x0D]) == "image/png" && format_of([0xFF]) == "application/octet-stream"
+}
+
+test "levels of ink" {
+    for v in [(0u32, Option<u32>.Some(0)), (100, .Some(100)), (101, .None), (0xFFFFFFFE, .None)] {
+        let r = Request { out: std.bytes.Bytes.new() }
+        r.out.push_bytes([2, 0, 0, 0, 0, 0, 0, 1, 4])
+        r.number(INTEGER, "marker-levels", v.0)
+        assert level(parse_answer((move r).finish([])).get()?.values("marker-levels")[0]) == v.1
+    }
+    assert level(.Other) is .None
+}
+
+test "options that make no sense" {
+    let p = Printer { host: "p" }
+    for o in [Options { copies: 0 }, Options { copies: 10000 }, Options { pages: .Some((0, 1)) }, Options { pages: .Some((3, 2)) }, Options { pages: .Some((1, 0xFFFFFFFF)) }] { assert (try job_request(PRINT_JOB, p, o, "x")) is .Err(_) }
+    assert paper_name("A4") == "iso_a4_210x297mm" && paper_name("custom_1") == "custom_1"
+}

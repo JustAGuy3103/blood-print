@@ -1,0 +1,198 @@
+/// The Internet Printing Protocol: how questions and answers are written (RFC 8010).
+namespace print
+
+/// What a printer is asked to do.
+priv const PRINT_JOB: u16 = 0x0002
+priv const VALIDATE_JOB: u16 = 0x0004
+priv const CANCEL_JOB: u16 = 0x0008
+priv const GET_JOB: u16 = 0x0009
+priv const GET_PRINTER: u16 = 0x000B
+
+/// Groups of attributes.
+priv const OPERATION: u8 = 0x01
+priv const JOB: u8 = 0x02
+priv const END: u8 = 0x03
+priv const PRINTER: u8 = 0x04
+priv const UNSUPPORTED: u8 = 0x05
+
+/// Kinds of values.
+priv const INTEGER: u8 = 0x21
+priv const BOOLEAN: u8 = 0x22
+priv const ENUM: u8 = 0x23
+priv const RANGE: u8 = 0x33
+priv const COLLECTION: u8 = 0x34
+priv const TEXT_WITH_LANGUAGE: u8 = 0x35
+priv const NAME_WITH_LANGUAGE: u8 = 0x36
+priv const COLLECTION_END: u8 = 0x37
+priv const NAME: u8 = 0x42
+priv const KEYWORD: u8 = 0x44
+priv const URI: u8 = 0x45
+priv const CHARSET: u8 = 0x47
+priv const LANGUAGE: u8 = 0x48
+priv const FORMAT: u8 = 0x49
+
+/// A question that is being written.
+struct Request {
+    out: std.bytes.Bytes
+}
+
+fn Request.start(operation: u16, uri: str, user: str) -> Request {
+    let r = Request { out: std.bytes.Bytes.new() }
+    // Version 2.0. `with_version` changes it.
+    r.out.push_bytes([2, 0])
+    r.out.push_u16_be(operation)
+    r.out.push_u32_be(1)
+    r.group(OPERATION)
+    r.text(CHARSET, "attributes-charset", "utf-8")
+    r.text(LANGUAGE, "attributes-natural-language", "en")
+    r.text(URI, "printer-uri", uri)
+    if !user.is_empty() { r.text(NAME, "requesting-user-name", user) }
+    r
+}
+
+fn Request.group(mut r: Request, tag: u8) { r.out.push_byte(tag) }
+
+fn Request.value(mut r: Request, tag: u8, name: str, value: [u8]) requires name.len() < 65536 && value.len() < 65536 {
+    r.out.push_byte(tag)
+    r.out.push_u16_be(name.len().to_u16())
+    r.out.push_str(name)
+    r.out.push_u16_be(value.len().to_u16())
+    r.out.push_bytes(value)
+}
+
+/// The protocol allows 255 bytes for names.
+fn Request.text(mut r: Request, tag: u8, name: str, text: str) {
+    let end = std.num.min(text.len(), if tag == URI { 1023 } else { 255 })
+    while !text.is_char_boundary(end) { end -= 1 }
+    r.value(tag, name, std.bytes.of_str(text[0..end]))
+}
+
+fn Request.number(mut r: Request, tag: u8, name: str, number: u32) {
+    r.value(tag, name, [(number >> 24).to_u8(), (number >> 16 & 255).to_u8(), (number >> 8 & 255).to_u8(), (number & 255).to_u8()])
+}
+
+fn Request.flag(mut r: Request, name: str, on: bool) { r.value(BOOLEAN, name, [if on { 1 } else { 0 }]) }
+
+/// The whole question with the document behind it.
+fn Request.finish(move r: Request, document: [u8]) -> Vec<u8> {
+    let out = r.out.clone()
+    out.push_byte(END)
+    out.push_bytes(document)
+    out.into_vec()
+}
+
+@derive(Eq, Show)
+enum Value {
+    Number(i32),
+    Flag(bool),
+    Text(str),
+    Range { from: i32, to: i32 },
+    /// Nothing that is used here.
+    Other,
+}
+
+@derive(Eq, Show)
+struct Attribute {
+    group: u8
+    name: str
+    values: Vec<Value>
+}
+
+struct Answer {
+    status: u16
+    attributes: Vec<Attribute>
+}
+
+/// Reads an answer. Nothing in it may make the program stop.
+priv fn parse_answer(bytes: [u8]) -> Option<Answer> {
+    if bytes.len() < 9 { return .None }
+    let out = Answer { status: be16(bytes, 2), attributes: [] }
+    let at: u64 = 8
+    let group: u8 = 0
+    // Collections hold attributes of their own, which are left out.
+    let depth: u64 = 0
+    while at < bytes.len() {
+        let tag = bytes[at]
+        at += 1
+        if tag == END { return .Some(out) }
+        if tag < 0x10 {
+            group = tag
+            depth = 0
+            continue
+        }
+        let .Some(name) = field(bytes, mut at) else { return .None }
+        let .Some(data) = field(bytes, mut at) else { return .None }
+        if tag == COLLECTION_END {
+            if depth > 0 { depth -= 1 }
+            continue
+        }
+        if depth == 0 {
+            let value = read_value(tag, bytes[data.0..data.1])
+            if name.0 < name.1 {
+                out.attributes.push(Attribute { group, name: std.text.from_utf8_lossy(bytes[name.0..name.1]), values: [value] })
+            } else if !out.attributes.is_empty() {
+                // Without a name it is one more value of the attribute before.
+                let last = out.attributes.len() - 1
+                out.attributes[last].values.push(value)
+            }
+        }
+        if tag == COLLECTION { depth += 1 }
+    }
+    .None
+}
+
+/// Where a field with its length in front is.
+priv fn field(bytes: [u8], mut at: u64) -> Option<(u64, u64)> {
+    if at + 2 > bytes.len() { return .None }
+    let start = at + 2
+    let end = start + be16(bytes, at).to_u64()
+    if end > bytes.len() { return .None }
+    at = end
+    .Some((start, end))
+}
+
+priv fn read_value(tag: u8, data: [u8]) -> Value {
+    if (tag == INTEGER || tag == ENUM) && data.len() == 4 { return .Number(be32(data, 0)) }
+    if tag == BOOLEAN && data.len() == 1 { return .Flag(data[0] != 0) }
+    if tag == RANGE && data.len() == 8 { return .Range { from: be32(data, 0), to: be32(data, 4) } }
+    if tag == TEXT_WITH_LANGUAGE || tag == NAME_WITH_LANGUAGE {
+        let at: u64 = 0
+        let _ = field(data, mut at)
+        if field(data, mut at) is .Some(text) { return .Text(std.text.from_utf8_lossy(data[text.0..text.1])) }
+        return .Other
+    }
+    if tag >= 0x40 && tag < 0x4A { return .Text(std.text.from_utf8_lossy(data)) }
+    .Other
+}
+
+priv fn be16(bytes: [u8], at: u64) -> u16 requires bytes.len() >= 2 && at <= bytes.len() - 2 { bytes[at].to_u16() << 8 | bytes[at + 1].to_u16() }
+
+priv fn be32(bytes: [u8], at: u64) -> i32 requires bytes.len() >= 4 && at <= bytes.len() - 4 {
+    std.u32.cast_signed(bytes[at].to_u32() << 24 | bytes[at + 1].to_u32() << 16 | bytes[at + 2].to_u32() << 8 | bytes[at + 3].to_u32())
+}
+
+fn Answer.values(a: Answer, name: str) -> Vec<Value> {
+    for x in a.attributes { if x.name == name { return x.values.clone() } }
+    []
+}
+
+fn Answer.texts(a: Answer, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for v in a.values(name) { if v is .Text(t) { out.push(t.clone()) } }
+    out
+}
+
+fn Answer.text(a: Answer, name: str) -> str {
+    let all = a.texts(name)
+    if all.is_empty() { "" } else { all[0].clone() }
+}
+
+fn Answer.number(a: Answer, name: str) -> Option<i32> {
+    for v in a.values(name) { if v is .Number(n) { return .Some(n) } }
+    .None
+}
+
+fn Answer.flag(a: Answer, name: str) -> Option<bool> {
+    for v in a.values(name) { if v is .Flag(f) { return .Some(f) } }
+    .None
+}

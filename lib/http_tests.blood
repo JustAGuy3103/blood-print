@@ -1,0 +1,39 @@
+namespace print
+
+priv fn response(text: str) -> Response { parse_response(std.bytes.of_str(text)) }
+
+priv fn body(text: str) -> Response { .Body(std.bytes.of_str(text)) }
+
+test "answers of a web server" {
+    assert response("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabcde") == body("abc")
+    assert response("HTTP/1.1 200 OK\r\n\r\nabc") == body("abc")
+    assert response("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\ncontent-length : 2\r\n\r\nab") == body("ab")
+    assert response("HTTP/1.0 401 No\r\n\r\n") == .Refused(401)
+    for bad in ["", "abc", "HTTP/1.1", "\r\n\r\n", "HTTP/1.1 x\r\n\r\n", "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nab", "HTTP/1.1 200 OK\r\nContent-Length: x\r\n\r\nab", "SSH 200\r\n\r\n"] { assert response(bad) == .Damaged }
+}
+
+test "answers in pieces" {
+    let head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: Chunked\r\n\r\n"
+    let whole = "${head}3\r\nabc\r\nA;x=y\r\n0123456789\r\n0\r\n\r\n"
+    assert response(whole) == body("abc0123456789")
+    // Sizes are hexadecimal.
+    for size in [("9", 9u64), ("a", 10), ("F", 15), ("0f", 15), ("10", 16)] {
+        let text = ""
+        for _ in 0..size.1 { text.push("x") }
+        assert response("$head${size.0}\r\n$text\r\n0\r\n\r\n") == body(text)
+    }
+    assert response("${head}g\r\nab\r\n0\r\n\r\n") == .Damaged
+    let bytes = std.bytes.of_str(whole)
+    for i in 0..bytes.len() - 4 {
+        assert !is_complete(bytes[0..i])
+        assert i < head.len() || parse_response(bytes[0..i]) == .Damaged
+    }
+    assert is_complete(bytes)
+    for bad in ["", "x", "FFFFFFFF\r\nab", "FFFFFFFFFFFFFFFFFF\r\nab", "3\r\nab", "3"] { assert response("$head$bad") == .Damaged }
+}
+
+test "when an answer is complete" {
+    assert is_complete(std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\na")) && !is_complete(std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\na"))
+    // Then the end of the connection is the end of the answer.
+    assert !is_complete(std.bytes.of_str("HTTP/1.1 200 OK\r\n\r\na"))
+}

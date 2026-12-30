@@ -1,0 +1,8 @@
+/// The `printer` command-line program.
+Package {
+    name: "print_cli"
+    version: "0.1.0"
+    entry: "print_cli.main"
+    caps: [.Env, .Fs, .Net, .Clock, .Stdio]
+    deps: [Dep { name: "print", source: .Path { path: "../lib" }, caps: [.Clock, .Net] }]
+}

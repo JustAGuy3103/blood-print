@@ -1,0 +1,45 @@
+namespace print
+
+@derive(Copy, Eq, Show)
+pub enum ErrorKind {
+    /// The address makes no sense.
+    BadAddress,
+    /// Nothing answers there, or it stopped answering.
+    NoConnection,
+    /// Something answers, but it does not speak IPP at this path.
+    NoPrinter,
+    /// The printer only accepts encrypted connections, or wants a password. Both are not supported.
+    Protected,
+    /// The printer cannot print this kind of file, or does not have this paper or option.
+    Unsupported,
+    /// There is no such job.
+    NoJob,
+    /// The printer does not accept jobs now.
+    Busy,
+    /// Any other refusal.
+    Refused,
+}
+
+/// `message` is meant for people.
+@derive(Eq, Show)
+pub struct Error {
+    pub kind: ErrorKind
+    pub message: str
+}
+
+/// `details` are the names of options that the printer does not know.
+priv fn status_error(status: u16, details: str) -> Error {
+    match status {
+        0x0401 | 0x0402 | 0x0403 => Error { kind: .Protected, message: "the printer does not allow this without a password" },
+        0x0406 | 0x0407 => Error { kind: .NoJob, message: "the printer does not know this, perhaps the job is already gone" },
+        0x0404 => Error { kind: .Refused, message: "this is not possible now, perhaps the job is already finished" },
+        0x0408 => Error { kind: .Unsupported, message: "the document is too large for the printer" },
+        0x040A => Error { kind: .Unsupported, message: "the printer cannot print this kind of file" },
+        0x0411 => Error { kind: .Unsupported, message: "the printer says that the file is damaged" },
+        0x040B => Error { kind: .Unsupported, message: if details.is_empty() { "the printer does not support one of the options" } else { "the printer does not support: $details" } },
+        0x0501 => Error { kind: .Unsupported, message: "the printer does not know this command" },
+        0x0502 | 0x0505 | 0x0506 | 0x0507 => Error { kind: .Busy, message: "the printer does not accept jobs now" },
+        0x0504 => Error { kind: .Refused, message: "the printer has a problem, look at its display" },
+        _ => Error { kind: .Refused, message: "the printer refused with status $status" },
+    }
+}

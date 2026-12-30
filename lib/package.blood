@@ -1,0 +1,6 @@
+/// Print on network printers, without a driver (IPP).
+Package {
+    name: "print"
+    version: "0.1.0"
+    caps: [.Clock, .Net]
+}

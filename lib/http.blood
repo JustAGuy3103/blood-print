@@ -1,0 +1,184 @@
+/// Sends a question to a printer and gets the answer. IPP travels inside of HTTP.
+namespace print
+
+/// An answer is a few kilobytes. This is far more than any printer needs.
+priv const MAX_ANSWER: u64 = 16 * 1024 * 1024
+priv const PIECE: u64 = 64 * 1024
+
+priv fn exchange(p: Printer, body: [u8]) -> Vec<u8> needs { std.sys.Net, std.sys.Dns, std.sys.Clock } fails { Error } {
+    let head = "POST ${p.path} HTTP/1.1\r\nHost: ${p.authority()}\r\nContent-Type: application/ipp\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n"
+    let fd = p.connect()?
+    defer close(move fd)
+    let answer = std.bytes.Bytes.new()
+    try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        let out = std.bytes.Bytes.new()
+        out.push_str(head)
+        out.push_bytes(body)
+        // A printer may refuse before it has read everything. Then its answer says why.
+        let refused = (try send_all(fd, out, p.patience)) is .Err(_)
+        receive_all(fd, mut answer, p.patience) catch { std.sys.IoError { path, kind } => { if answer.is_empty() { fail std.sys.IoError { path, kind } } } }
+        if refused && answer.is_empty() { fail lost(p) }
+    } catch {
+        std.sys.IoError { .. } => fail lost(p),
+        Error { kind, message } => fail Error { kind, message },
+    }
+    if answer.is_empty() { fail lost(p) }
+    match parse_response(answer.view_of()) {
+        .Body(content) => content.clone(),
+        .Refused(code) => fail http_error(code, p),
+        .Damaged => fail Error { kind: .NoPrinter, message: "${p.authority()}: the answer is damaged or does not come from a printer" },
+    }
+}
+
+/// The answer is there already, so a problem while closing does not matter.
+priv fn close(move fd: std.os.Fd) needs { std.sys.Net } { match try std.sys.Net.close(move fd) { .Ok(_) | .Err(_) => {} } }
+
+priv fn lost(p: Printer) -> Error { Error { kind: .NoConnection, message: "${p.authority()}: the printer does not answer" } }
+
+fn Printer.connect(p: Printer) -> std.os.Fd needs { std.sys.Net, std.sys.Dns } fails { Error } {
+    let names = std.sys.Dns.resolve(p.host) catch { _ => fail Error { kind: .NoConnection, message: "${p.host}: there is no device with this name" } }
+    let addresses = std.sys.SocketAddr.from_dns(names, p.port) catch { std.Malformed { .. } => fail Error { kind: .NoConnection, message: "${p.host}: there is no device with this name" } }
+    for a in addresses {
+        if (try std.sys.Net.connect(a, .Some(std.os.Timespec { sec: 5, nsec: 0 }))) is .Ok(fd) { return move fd }
+    }
+    fail Error { kind: .NoConnection, message: "${p.authority()}: no connection, check the address and that the printer is on" }
+}
+
+/// Fails if nothing moves for `patience` seconds.
+priv fn send_all(fd: std.os.Fd, bytes: std.bytes.Bytes, patience: u32) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let at: u64 = 0
+    let last = std.time.Timer.start()
+    while at < bytes.len() {
+        match try std.sys.Net.send_from(fd, bytes, at) {
+            .Ok(count) => {
+                at += count
+                last = std.time.Timer.start()
+            },
+            .Err(e) => wait_or_fail(e, last, patience)?,
+        }
+    }
+}
+
+priv fn receive_all(fd: std.os.Fd, mut into: std.bytes.Bytes, patience: u32) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let last = std.time.Timer.start()
+    while into.len() < MAX_ANSWER && !is_complete(into.view_of()) {
+        match try std.sys.Net.recv_upto(fd, mut into, PIECE) {
+            .Ok(0) => return,
+            .Ok(_) => { last = std.time.Timer.start() },
+            .Err(e) => wait_or_fail(e, last, patience)?,
+        }
+    }
+}
+
+priv fn wait_or_fail(e: std.sys.IoError, last: std.time.Timer, patience: u32) needs { std.sys.Clock } fails { std.sys.IoError } {
+    let later = e.kind is .WouldBlock || std.sys.IoKind.is_interrupted(e.kind)
+    if !later || last.elapsed_ms() > patience.to_u64() * 1000 { fail std.sys.IoError { path: e.path.clone(), kind: e.kind } }
+    std.sys.Clock.sleep(std.time.millis(10))
+}
+
+@derive(Eq, Show)
+priv enum Response {
+    Body(Vec<u8>),
+    Refused(u32),
+    Damaged,
+}
+
+/// Some printers keep the connection open although they were asked to close it.
+priv fn is_complete(bytes: [u8]) -> bool {
+    let .Some(head) = final_head(bytes) else { return false }
+    let body = bytes[head.1..]
+    if is_chunked(head.0) { return join_chunks(body) is .Some(_) }
+    if header(head.0, "content-length") is .Some(text) {
+        let length: Option<u64> = try std.num.parse_u64(text)
+        return body.len() >= (length ?? 0)
+    }
+    false
+}
+
+priv fn parse_response(bytes: [u8]) -> Response {
+    let .Some(head) = final_head(bytes) else { return .Damaged }
+    let code = status_code(head.0)
+    if code == 0 { return .Damaged }
+    if code != 200 { return .Refused(code) }
+    let body = bytes[head.1..]
+    if is_chunked(head.0) { return if join_chunks(body) is .Some(all) { .Body(all) } else { .Damaged } }
+    if header(head.0, "content-length") is .Some(text) {
+        let length: Option<u64> = try std.num.parse_u64(text)
+        let .Some(n) = length else { return .Damaged }
+        return if body.len() >= n { .Body(body[0..n].to_vec()) } else { .Damaged }
+    }
+    .Body(body.to_vec())
+}
+
+/// The head of the answer and where its body starts. `100 Continue` may come before it.
+priv fn final_head(bytes: [u8]) -> Option<(str, u64)> {
+    let start: u64 = 0
+    let at: u64 = 0
+    while at + 4 <= bytes.len() {
+        if !(bytes[at] == '\r' && bytes[at + 1] == '\n' && bytes[at + 2] == '\r' && bytes[at + 3] == '\n') {
+            at += 1
+            continue
+        }
+        let head = std.text.from_utf8_lossy(bytes[start..at])
+        at += 4
+        let code = status_code(head)
+        if code < 100 || code >= 200 { return .Some((head, at)) }
+        start = at
+    }
+    .None
+}
+
+/// `HTTP/1.1 200 OK`, or 0 if it is something else.
+priv fn status_code(head: str) -> u32 {
+    let words = std.text.split_whitespace(std.text.split(head, "\r\n")[0])
+    if words.len() < 2 || !std.text.starts_with(words[0], "HTTP/") { return 0 }
+    let code: Option<u32> = try std.num.parse_u32(words[1])
+    code ?? 0
+}
+
+priv fn header(head: str, name: str) -> Option<str> {
+    for line in std.text.split(head, "\r\n") {
+        let colon = std.text.find(line, ":") ?? continue
+        if std.text.ascii_lower_str(line[0..colon].trim()) == name { return .Some(line[colon + 1..].trim()) }
+    }
+    .None
+}
+
+priv fn is_chunked(head: str) -> bool { if header(head, "transfer-encoding") is .Some(e) { std.text.ascii_lower_str(e) == "chunked" } else { false } }
+
+/// Puts the pieces of an answer together. `None` while the last one is missing.
+priv fn join_chunks(body: [u8]) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    loop {
+        let size: u64 = 0
+        let digits: u64 = 0
+        while at < body.len() && hex_digit(body[at]) < 16 && digits < 8 {
+            size = size * 16 + hex_digit(body[at]).to_u64()
+            digits += 1
+            at += 1
+        }
+        if digits == 0 { return .None }
+        // The rest of the line is not used.
+        while at < body.len() && body[at] != '\n' { at += 1 }
+        at += 1
+        if size == 0 { return if at <= body.len() { .Some(out) } else { .None } }
+        if at + size + 2 > body.len() { return .None }
+        for b in body[at..at + size] { out.push(b) }
+        at += size + 2
+    }
+}
+
+/// 99 if it is none.
+priv fn hex_digit(b: u8) -> u8 { if b >= '0' && b <= '9' { b - '0' } else if b >= 'a' && b <= 'f' { b - 'a' + 10 } else if b >= 'A' && b <= 'F' { b - 'A' + 10 } else { 99 } }
+
+priv fn http_error(code: u32, p: Printer) -> Error {
+    match code {
+        401 | 403 => Error { kind: .Protected, message: "${p.authority()}: the printer wants a password, which is not supported" },
+        426 | 301 | 302 | 307 | 308 => Error { kind: .Protected, message: "${p.authority()}: the printer only accepts encrypted connections, which are not supported" },
+        413 => Error { kind: .Unsupported, message: "the document is too large for the printer" },
+        503 => Error { kind: .Busy, message: "${p.authority()}: the printer does not accept jobs now" },
+        _ => Error { kind: .NoPrinter, message: "${p.authority()}: there is no printer at ${p.path} (HTTP status $code)" },
+    }
+}
