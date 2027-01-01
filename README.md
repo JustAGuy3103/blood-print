@@ -74,6 +74,7 @@ The program needs `caps: [.Clock, .Fs, .Net, .Stdio]`.
 | Messages and kinds of errors | `lib/error.blood` |
 | The format of questions and answers | `lib/ipp.blood` |
 | Connections, for example encryption | `lib/http.blood` |
+| A new version | `version` in both `package.blood` files and in `cli/main.blood`, `--tag` in this file, and an entry in `CHANGELOG.md` |
 | Blood version | `toolchain` in `workspace.blood` |
 
 ## Tests
@@ -85,6 +86,10 @@ scripts/test-cli.py build/printer
 
 The script starts simulated printers on this computer, also slow, old and broken ones, and checks every byte
 that arrives. No real printer is used.
+
+## Changes
+
+[CHANGELOG.md](CHANGELOG.md) lists what changed in each version and what does not work.
 
 ## License
 
